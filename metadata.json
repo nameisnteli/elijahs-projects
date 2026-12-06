@@ -1,0 +1,6 @@
+{
+  "name": "Studio Vault",
+  "description": "Personal Cloudflare R2 project archive and playable theater for WebXR, Three.js, Unity, APK/EXE releases, and MP4 devlogs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
