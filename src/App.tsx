@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, FolderPlus, Plus } from 'lucide-react';
+import { ChevronRight, EyeOff, FolderPlus, Plus } from 'lucide-react';
 import { BinCard } from './components/BinCard';
 import { Header } from './components/Header';
 import { PasscodeModal } from './components/PasscodeModal';
@@ -9,7 +9,17 @@ import { SideRail, type CategoryFilter } from './components/SideRail';
 import { ThemeStudioModal } from './components/ThemeStudioModal';
 import { UploadStudioModal } from './components/UploadStudioModal';
 import { VersionBinView } from './components/VersionBinView';
-import { categoryLabel, fetchCatalog, fetchConfigStatus, verifySession } from './lib/api';
+import {
+  categoryLabel,
+  createGlobalTag,
+  deleteGlobalTag,
+  fetchCatalog,
+  fetchConfigStatus,
+  isHiddenByTags,
+  normalizeTagsClient,
+  updateProjectTags,
+  verifySession,
+} from './lib/api';
 import {
   applyThemeToDom,
   BUILT_IN_THEMES,
@@ -26,14 +36,32 @@ import type {
   VaultCatalog,
 } from './types';
 
+const HIDDEN_TAGS_STORAGE_KEY = 'elijahs_projects_hidden_tags_v1';
+
+function loadHiddenTags(): string[] {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_TAGS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [configStatus, setConfigStatus] = useState<SystemConfigStatus | null>(null);
-  const [catalog, setCatalog] = useState<VaultCatalog>({ updatedAt: '', projects: [] });
+  const [catalog, setCatalog] = useState<VaultCatalog>({
+    updatedAt: '',
+    tags: ['default'],
+    projects: [],
+  });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [hiddenTags, setHiddenTags] = useState<string[]>(() => loadHiddenTags());
 
   // Bin navigation state: All Bins -> Open Project Bin -> Open Version Bin
   const [openProjectSlug, setOpenProjectSlug] = useState<string | null>(null);
@@ -118,6 +146,85 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(HIDDEN_TAGS_STORAGE_KEY, JSON.stringify(hiddenTags));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [hiddenTags]);
+
+  const allTags = useMemo(() => {
+    const seen = new Set<string>(['default']);
+    const out: string[] = ['default'];
+    const addTag = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (seen.has(lower)) return;
+      seen.add(lower);
+      out.push(clean);
+    };
+    for (const t of catalog.tags || []) addTag(t);
+    for (const proj of catalog.projects) {
+      for (const t of normalizeTagsClient(proj.tags)) addTag(t);
+      for (const ver of proj.versions) {
+        for (const t of normalizeTagsClient(ver.tags)) addTag(t);
+      }
+    }
+    return out;
+  }, [catalog]);
+
+  const handleToggleHideTag = (tag: string) => {
+    const lower = tag.toLowerCase();
+    setHiddenTags((prev) =>
+      prev.some((t) => t.toLowerCase() === lower)
+        ? prev.filter((t) => t.toLowerCase() !== lower)
+        : [...prev, tag]
+    );
+  };
+
+  const handleSoloTag = (tag: string) => {
+    const lower = tag.toLowerCase();
+    setHiddenTags(allTags.filter((t) => t.toLowerCase() !== lower));
+  };
+
+  const handleShowAllTags = () => {
+    setHiddenTags([]);
+  };
+
+  const handleCreateGlobalTag = async (tag: string) => {
+    if (!isAuthenticated) {
+      setPostUnlockTarget('stay');
+      setShowPasscodeModal(true);
+      return;
+    }
+    const res = await createGlobalTag(adminToken, tag);
+    setCatalog(res.catalog);
+  };
+
+  const handleDeleteGlobalTag = async (tag: string) => {
+    if (!isAuthenticated) {
+      setPostUnlockTarget('stay');
+      setShowPasscodeModal(true);
+      return;
+    }
+    const res = await deleteGlobalTag(adminToken, tag);
+    setCatalog(res.catalog);
+    const lower = tag.toLowerCase();
+    setHiddenTags((prev) => prev.filter((t) => t.toLowerCase() !== lower));
+  };
+
+  const handleUpdateProjectTagsFromCard = async (slug: string, nextTags: string[]) => {
+    if (!isAuthenticated) {
+      setPostUnlockTarget('stay');
+      setShowPasscodeModal(true);
+      return;
+    }
+    const res = await updateProjectTags(adminToken, slug, nextTags);
+    setCatalog(res.catalog);
+  };
+
   const openProject = useMemo(
     () => catalog.projects.find((p) => p.slug === openProjectSlug) || null,
     [catalog.projects, openProjectSlug]
@@ -131,6 +238,9 @@ export default function App() {
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return catalog.projects.filter((project) => {
+      if (isHiddenByTags(project.tags, hiddenTags)) {
+        return false;
+      }
       if (categoryFilter !== 'all' && project.category !== categoryFilter) {
         return false;
       }
@@ -139,10 +249,21 @@ export default function App() {
         project.title.toLowerCase().includes(q) ||
         project.summary.toLowerCase().includes(q) ||
         project.stack.some((s) => s.toLowerCase().includes(q)) ||
+        normalizeTagsClient(project.tags).some((t) => t.toLowerCase().includes(q)) ||
         project.versions.some((v) => v.version.toLowerCase().includes(q))
       );
     });
-  }, [catalog.projects, categoryFilter, searchQuery]);
+  }, [catalog.projects, categoryFilter, searchQuery, hiddenTags]);
+
+  const hiddenByTagProjectCount = useMemo(
+    () =>
+      catalog.projects.filter(
+        (p) =>
+          (categoryFilter === 'all' || p.category === categoryFilter) &&
+          isHiddenByTags(p.tags, hiddenTags)
+      ).length,
+    [catalog.projects, categoryFilter, hiddenTags]
+  );
 
   const totalVersions = catalog.projects.reduce((acc, p) => acc + p.versions.length, 0);
   const totalVideos = catalog.projects.reduce(
@@ -190,7 +311,6 @@ export default function App() {
         themeColors={themeColors}
         onResetHome={() => handleSelectCategoryFromNav('all')}
         onSelectCategory={handleSelectCategoryFromNav}
-        onOpenSetup={() => setShowSetupModal(true)}
         onOpenThemeStudio={() => setShowThemeModal(true)}
         onPrimaryAction={() => {
           if (!isAuthenticated) {
@@ -210,6 +330,9 @@ export default function App() {
           searchQuery={searchQuery}
           openProjectSlug={openProjectSlug}
           openVersionId={openVersionId}
+          allTags={allTags}
+          hiddenTags={hiddenTags}
+          isAuthenticated={isAuthenticated}
           onSelectCategory={(cat) => {
             setCategoryFilter(cat);
             setOpenProjectSlug(null);
@@ -224,6 +347,11 @@ export default function App() {
             setOpenProjectSlug(proj.slug);
             setOpenVersionId(verId);
           }}
+          onToggleHideTag={handleToggleHideTag}
+          onSoloTag={handleSoloTag}
+          onShowAllTags={handleShowAllTags}
+          onCreateTag={handleCreateGlobalTag}
+          onDeleteTag={handleDeleteGlobalTag}
         />
 
         <main className="flex-1 min-w-0 px-6 py-6 sm:px-8 sm:py-8">
@@ -316,14 +444,19 @@ export default function App() {
             ) : !configStatus?.r2Configured ? (
               <div className="rounded-2xl border border-[var(--tv-border)] bg-[var(--tv-surface)] p-8 sm:p-10">
                 <p className="text-xs font-medium text-[var(--tv-accent-fg)]">
-                  Cloudflare R2 Setup Required
+                  Server Environment Keys Missing
                 </p>
                 <h1 className="mt-2 font-display text-2xl font-bold text-[var(--tv-surface-text)]">
-                  Connect your Cloudflare R2 bucket to open your project bins
+                  Add your R2 keys to your host&apos;s Environment tab
                 </h1>
                 <p className="mt-3 text-sm text-[var(--tv-surface-muted)] max-w-2xl leading-relaxed">
-                  Add your four R2 API keys in AI Studio Settings → Secrets, then create project
-                  bins, version bins, playable WebXR/Unity builds, and unlimited MP4 devlogs.
+                  Private API secrets are never included in GitHub exports. Add{' '}
+                  <span className="font-mono text-[var(--tv-surface-text)]">
+                    {configStatus?.missingKeys.join(', ') || 'R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME'}
+                  </span>{' '}
+                  (and <span className="font-mono text-[var(--tv-surface-text)]">ADMIN_PASSCODE</span>) once in your hosting
+                  dashboard (for example <strong className="text-[var(--tv-surface-text)]">Render Dashboard → Environment</strong>)
+                  and save—your project bins will appear automatically with no in-site setup needed.
                 </p>
                 <div className="mt-6 flex flex-wrap items-center gap-3">
                   <button
@@ -331,7 +464,7 @@ export default function App() {
                     onClick={() => setShowSetupModal(true)}
                     className="px-4 py-2.5 rounded-lg bg-[var(--tv-accent)] text-[var(--tv-accent-text)] text-xs font-semibold hover:bg-[var(--tv-accent-hover)] cursor-pointer"
                   >
-                    Open R2 Keys &amp; CORS Guide
+                    View Required Keys &amp; Render Steps
                   </button>
                   <button
                     type="button"
@@ -348,6 +481,8 @@ export default function App() {
                 version={openVersion}
                 isAuthenticated={isAuthenticated}
                 adminToken={adminToken}
+                allTags={allTags}
+                hiddenTags={hiddenTags}
                 onRequireUnlock={() => {
                   setPostUnlockTarget('stay');
                   setShowPasscodeModal(true);
@@ -355,12 +490,15 @@ export default function App() {
                 onBackToProject={() => setOpenVersionId(null)}
                 onSelectVersion={(verId) => setOpenVersionId(verId)}
                 onCatalogUpdated={(nextCatalog) => setCatalog(nextCatalog)}
+                onCreateTag={handleCreateGlobalTag}
               />
             ) : openProject ? (
               <ProjectBinView
                 project={openProject}
                 isAuthenticated={isAuthenticated}
                 adminToken={adminToken}
+                allTags={allTags}
+                hiddenTags={hiddenTags}
                 onRequireUnlock={() => {
                   setPostUnlockTarget('stay');
                   setShowPasscodeModal(true);
@@ -372,6 +510,8 @@ export default function App() {
                 onOpenVersion={(verId) => setOpenVersionId(verId)}
                 onCreateVersionBin={handlePrimaryUploadAction}
                 onCatalogUpdated={(nextCatalog) => setCatalog(nextCatalog)}
+                onShowAllTags={handleShowAllTags}
+                onCreateTag={handleCreateGlobalTag}
               />
             ) : (
               <div className="space-y-6">
@@ -406,6 +546,31 @@ export default function App() {
                   </button>
                 </div>
 
+                {hiddenTags.length > 0 && (
+                  <div className="rounded-xl border border-[var(--tv-border)] bg-[var(--tv-surface)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <span className="inline-flex items-center gap-2 text-[var(--tv-surface-muted)]">
+                      <EyeOff className="w-3.5 h-3.5 text-[var(--tv-accent-fg)] shrink-0" />
+                      <span>
+                        Hiding tag{hiddenTags.length > 1 ? 's' : ''}:{' '}
+                        <span className="font-mono text-[var(--tv-surface-text)]">
+                          {hiddenTags.join(', ')}
+                        </span>
+                        {hiddenByTagProjectCount > 0 &&
+                          ` (${hiddenByTagProjectCount} project ${
+                            hiddenByTagProjectCount === 1 ? 'bin' : 'bins'
+                          } hidden)`}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleShowAllTags}
+                      className="font-semibold text-[var(--tv-accent-fg)] hover:opacity-80 cursor-pointer"
+                    >
+                      Show all tags
+                    </button>
+                  </div>
+                )}
+
                 {filteredProjects.length === 0 ? (
                   <div className="rounded-2xl border border-dashed border-[var(--tv-border-strong)] bg-[var(--tv-surface)] p-12 text-center">
                     <FolderPlus className="w-8 h-8 text-[var(--tv-accent-fg)] mx-auto mb-3 opacity-80" />
@@ -417,9 +582,9 @@ export default function App() {
                     <p className="mt-2 text-sm text-[var(--tv-surface-muted)] max-w-md mx-auto">
                       {catalog.projects.length === 0
                         ? 'Create your first named project bin, then throw version bins, devlog videos, playable ZIPs, and APKs/EXEs inside it.'
-                        : 'Try switching side tabs or clearing the search box.'}
+                        : 'Try showing hidden tags, switching side tabs, or clearing the search box.'}
                     </p>
-                    <div className="mt-6">
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                       {catalog.projects.length === 0 ? (
                         <button
                           type="button"
@@ -429,16 +594,28 @@ export default function App() {
                           {isAuthenticated ? 'Create First Project Bin' : 'Unlock & Create First Bin'}
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCategoryFilter('all');
-                            setSearchQuery('');
-                          }}
-                          className="px-4 py-2 rounded-lg border border-[var(--tv-border-strong)] text-xs font-medium text-[var(--tv-surface-muted)] hover:text-[var(--tv-surface-text)] cursor-pointer"
-                        >
-                          Show All Bins
-                        </button>
+                        <>
+                          {hiddenTags.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleShowAllTags}
+                              className="px-4 py-2 rounded-lg bg-[var(--tv-accent)] text-[var(--tv-accent-text)] text-xs font-semibold hover:bg-[var(--tv-accent-hover)] cursor-pointer"
+                            >
+                              Show All Tags
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCategoryFilter('all');
+                              setSearchQuery('');
+                              setHiddenTags([]);
+                            }}
+                            className="px-4 py-2 rounded-lg border border-[var(--tv-border-strong)] text-xs font-medium text-[var(--tv-surface-muted)] hover:text-[var(--tv-surface-text)] cursor-pointer"
+                          >
+                            Reset All Filters
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -448,10 +625,18 @@ export default function App() {
                       <BinCard
                         key={project.id}
                         project={project}
+                        allTags={allTags}
+                        isAuthenticated={isAuthenticated}
+                        onRequireUnlock={() => {
+                          setPostUnlockTarget('stay');
+                          setShowPasscodeModal(true);
+                        }}
                         onOpen={(proj) => {
                           setOpenProjectSlug(proj.slug);
                           setOpenVersionId(null);
                         }}
+                        onUpdateTags={handleUpdateProjectTagsFromCard}
+                        onCreateTag={handleCreateGlobalTag}
                       />
                     ))}
                   </div>

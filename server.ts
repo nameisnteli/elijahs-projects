@@ -42,6 +42,7 @@ const ADMIN_AUTH_KEY = '_studio/admin.json';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION_RE = /^[a-z0-9][a-z0-9._-]{0,38}$/i;
+const DEFAULT_TAG = 'default';
 
 const SESSION_COOKIE_NAME = 'sv_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
@@ -365,36 +366,90 @@ function normalizeVideoAsset(raw: unknown, fallbackDate: string): VideoAsset | n
   };
 }
 
+function sanitizeTag(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[<>"'`\r\n\t]+/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 32);
+}
+
+function normalizeTagList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [DEFAULT_TAG];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = sanitizeTag(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key === DEFAULT_TAG ? DEFAULT_TAG : clean);
+  }
+  return out.length > 0 ? out : [DEFAULT_TAG];
+}
+
+function collectCatalogTags(projects: ProjectEntry[], savedTags?: unknown): string[] {
+  const seen = new Set<string>([DEFAULT_TAG]);
+  const out: string[] = [DEFAULT_TAG];
+  const pushTag = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const clean = sanitizeTag(raw);
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    out.push(clean);
+  };
+
+  if (Array.isArray(savedTags)) {
+    for (const t of savedTags) pushTag(t);
+  }
+  for (const proj of projects) {
+    for (const t of proj.tags || []) pushTag(t);
+    for (const ver of proj.versions || []) {
+      for (const t of ver.tags || []) pushTag(t);
+    }
+  }
+  return out;
+}
+
 function normalizeCatalog(parsed: VaultCatalog): VaultCatalog {
-  const projects = Array.isArray(parsed.projects) ? parsed.projects : [];
+  const rawProjects = Array.isArray(parsed.projects) ? parsed.projects : [];
+  const projects: ProjectEntry[] = rawProjects.map((proj) => ({
+    ...proj,
+    tags: normalizeTagList((proj as Partial<ProjectEntry>).tags),
+    versions: Array.isArray(proj.versions)
+      ? proj.versions.map((ver) => {
+          const legacy = (ver as unknown as { video?: unknown }).video;
+          const rawVideos = Array.isArray(ver.videos)
+            ? ver.videos
+            : legacy
+              ? [legacy]
+              : [];
+          const videos = rawVideos
+            .map((item) => normalizeVideoAsset(item, ver.createdAt || new Date().toISOString()))
+            .filter((item): item is VideoAsset => Boolean(item));
+          return {
+            id: ver.id,
+            version: ver.version,
+            releaseNotes: ver.releaseNotes || '',
+            createdAt: ver.createdAt || new Date().toISOString(),
+            isFavorite: Boolean(ver.isFavorite),
+            tags: normalizeTagList((ver as Partial<ProjectVersion>).tags),
+            playableWeb: ver.playableWeb || null,
+            videos,
+            binaries: Array.isArray(ver.binaries) ? ver.binaries : [],
+          };
+        })
+      : [],
+  }));
+
   return {
     updatedAt: parsed.updatedAt || new Date().toISOString(),
-    projects: projects.map((proj) => ({
-      ...proj,
-      versions: Array.isArray(proj.versions)
-        ? proj.versions.map((ver) => {
-            const legacy = (ver as unknown as { video?: unknown }).video;
-            const rawVideos = Array.isArray(ver.videos)
-              ? ver.videos
-              : legacy
-                ? [legacy]
-                : [];
-            const videos = rawVideos
-              .map((item) => normalizeVideoAsset(item, ver.createdAt || new Date().toISOString()))
-              .filter((item): item is VideoAsset => Boolean(item));
-            return {
-              id: ver.id,
-              version: ver.version,
-              releaseNotes: ver.releaseNotes || '',
-              createdAt: ver.createdAt || new Date().toISOString(),
-              isFavorite: Boolean(ver.isFavorite),
-              playableWeb: ver.playableWeb || null,
-              videos,
-              binaries: Array.isArray(ver.binaries) ? ver.binaries : [],
-            };
-          })
-        : [],
-    })),
+    tags: collectCatalogTags(projects, (parsed as Partial<VaultCatalog>).tags),
+    projects,
   };
 }
 
@@ -412,7 +467,7 @@ async function readCatalogFromR2(): Promise<{ catalog: VaultCatalog; etag?: stri
     };
   } catch (err) {
     if (isNoSuchKeyError(err)) {
-      return { catalog: { updatedAt: new Date().toISOString(), projects: [] } };
+      return { catalog: { updatedAt: new Date().toISOString(), tags: [DEFAULT_TAG], projects: [] } };
     }
     throw err;
   }
@@ -422,6 +477,7 @@ async function writeCatalogToR2(catalog: VaultCatalog): Promise<VaultCatalog> {
   const { client, bucket } = createR2Client();
   const nextCatalog: VaultCatalog = {
     updatedAt: new Date().toISOString(),
+    tags: collectCatalogTags(catalog.projects, catalog.tags),
     projects: catalog.projects,
   };
   await client.send(
@@ -1146,6 +1202,7 @@ async function startServer() {
             .filter(Boolean)
             .slice(0, 8)
         : [];
+      const projectTags = normalizeTagList(req.body?.tags);
       const coverKey =
         typeof req.body?.coverKey === 'string' && isValidR2ProjectKey(req.body.coverKey)
           ? req.body.coverKey
@@ -1154,6 +1211,7 @@ async function startServer() {
         | {
             version?: string;
             releaseNotes?: string;
+            tags?: string[];
             playableWeb?: PlayableWebBuild | null;
             videos?: unknown[];
             video?: unknown;
@@ -1198,6 +1256,7 @@ async function startServer() {
           releaseNotes: (initialVersion.releaseNotes || '').trim(),
           createdAt: now,
           isFavorite: false,
+          tags: normalizeTagList(initialVersion.tags),
           playableWeb: initialVersion.playableWeb || null,
           videos: cleanVideos,
           binaries: Array.isArray(initialVersion.binaries)
@@ -1213,6 +1272,7 @@ async function startServer() {
         category,
         stack,
         summary,
+        tags: projectTags,
         coverKey,
         createdAt: now,
         updatedAt: now,
@@ -1273,12 +1333,15 @@ async function startServer() {
         return;
       }
 
+      const versionTags = normalizeTagList(req.body?.tags);
+
       const newVersion: ProjectVersion = {
         id: crypto.randomUUID(),
         version: versionLabel,
         releaseNotes,
         createdAt: now,
         isFavorite: false,
+        tags: versionTags,
         playableWeb,
         videos,
         binaries,
@@ -1499,16 +1562,49 @@ async function startServer() {
     }
   );
 
-  // Update metadata (favorite star / release notes) on a Version Bin
+  // Update project bin metadata (tags)
+  app.patch('/api/projects/:slug', requireAdmin, async (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug || '');
+      const hasTags = Array.isArray(req.body?.tags);
+      if (!hasTags) {
+        res.status(400).json({ error: 'Provide tags array to update.' });
+        return;
+      }
+
+      const nextTags = normalizeTagList(req.body.tags);
+      const result = await enqueueCatalogWrite(async () => {
+        const { catalog } = await readCatalogFromR2();
+        const project = catalog.projects.find((p) => p.slug === slug);
+        if (!project) {
+          throw Object.assign(new Error('Project bin not found.'), { statusCode: 404 });
+        }
+        project.tags = nextTags;
+        project.updatedAt = new Date().toISOString();
+        const savedCatalog = await writeCatalogToR2(catalog);
+        return { project, catalog: savedCatalog };
+      });
+
+      res.json(result);
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to update project tags.',
+      });
+    }
+  });
+
+  // Update metadata (favorite star / release notes / tags) on a Version Bin
   app.patch('/api/projects/:slug/versions/:versionId', requireAdmin, async (req, res) => {
     try {
       const slug = sanitizeSlug(req.params.slug || '');
       const versionId = req.params.versionId || '';
       const hasIsFavorite = typeof req.body?.isFavorite === 'boolean';
       const hasReleaseNotes = typeof req.body?.releaseNotes === 'string';
+      const hasTags = Array.isArray(req.body?.tags);
 
-      if (!hasIsFavorite && !hasReleaseNotes) {
-        res.status(400).json({ error: 'Provide isFavorite or releaseNotes to update.' });
+      if (!hasIsFavorite && !hasReleaseNotes && !hasTags) {
+        res.status(400).json({ error: 'Provide isFavorite, releaseNotes, or tags to update.' });
         return;
       }
 
@@ -1525,6 +1621,9 @@ async function startServer() {
         if (hasReleaseNotes) {
           ver.releaseNotes = req.body.releaseNotes.trim();
         }
+        if (hasTags) {
+          ver.tags = normalizeTagList(req.body.tags);
+        }
         project.updatedAt = new Date().toISOString();
         const savedCatalog = await writeCatalogToR2(catalog);
         return { project, version: ver, catalog: savedCatalog };
@@ -1535,6 +1634,67 @@ async function startServer() {
       const status = (err as { statusCode?: number }).statusCode || 500;
       res.status(status).json({
         error: err instanceof Error ? err.message : 'Failed to update version bin.',
+      });
+    }
+  });
+
+  // Create a custom tag in catalog tag library
+  app.post('/api/tags', requireAdmin, async (req, res) => {
+    try {
+      const rawTag = typeof req.body?.tag === 'string' ? req.body.tag : '';
+      const clean = sanitizeTag(rawTag);
+      if (!clean) {
+        res.status(400).json({ error: 'Please enter a tag name.' });
+        return;
+      }
+      const lower = clean.toLowerCase();
+      const canonical = lower === DEFAULT_TAG ? DEFAULT_TAG : clean;
+
+      const savedCatalog = await enqueueCatalogWrite(async () => {
+        const { catalog } = await readCatalogFromR2();
+        const existing = catalog.tags || [DEFAULT_TAG];
+        if (!existing.some((t) => t.toLowerCase() === lower)) {
+          catalog.tags = [...existing, canonical];
+        }
+        return writeCatalogToR2(catalog);
+      });
+
+      res.status(201).json({ tag: canonical, catalog: savedCatalog });
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to create tag.',
+      });
+    }
+  });
+
+  // Delete a custom tag from the catalog and fall affected bins back to default
+  app.delete('/api/tags/:tag', requireAdmin, async (req, res) => {
+    try {
+      const target = sanitizeTag(decodeURIComponent(req.params.tag || ''));
+      const lower = target.toLowerCase();
+      if (!target || lower === DEFAULT_TAG) {
+        res.status(400).json({ error: 'The default tag cannot be deleted.' });
+        return;
+      }
+
+      const savedCatalog = await enqueueCatalogWrite(async () => {
+        const { catalog } = await readCatalogFromR2();
+        catalog.tags = (catalog.tags || [DEFAULT_TAG]).filter((t) => t.toLowerCase() !== lower);
+        for (const proj of catalog.projects) {
+          proj.tags = normalizeTagList((proj.tags || []).filter((t) => t.toLowerCase() !== lower));
+          for (const ver of proj.versions) {
+            ver.tags = normalizeTagList((ver.tags || []).filter((t) => t.toLowerCase() !== lower));
+          }
+        }
+        return writeCatalogToR2(catalog);
+      });
+
+      res.json({ catalog: savedCatalog });
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode || 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to delete tag.',
       });
     }
   });

@@ -450,6 +450,28 @@ export async function uploadPlayableZip(
   return data.playableWeb;
 }
 
+export function normalizeTagsClient(tags?: string[]): string[] {
+  if (!Array.isArray(tags) || tags.length === 0) return ['default'];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(lower === 'default' ? 'default' : clean);
+  }
+  return out.length > 0 ? out : ['default'];
+}
+
+export function isHiddenByTags(itemTags: string[] | undefined, hiddenTags: string[]): boolean {
+  if (!hiddenTags || hiddenTags.length === 0) return false;
+  const hiddenSet = new Set(hiddenTags.map((t) => t.toLowerCase()));
+  const effective = normalizeTagsClient(itemTags);
+  return effective.some((t) => hiddenSet.has(t.toLowerCase()));
+}
+
 export async function createProject(
   token: string | null | undefined,
   payload: {
@@ -458,10 +480,12 @@ export async function createProject(
     category: ProjectCategory;
     stack: string[];
     summary: string;
+    tags?: string[];
     coverKey: string | null;
     initialVersion?: {
       version: string;
       releaseNotes: string;
+      tags?: string[];
       playableWeb: PlayableWebBuild | null;
       videos: VideoAsset[];
       binaries: BinaryArtifact[];
@@ -483,6 +507,7 @@ export async function addProjectVersion(
   payload: {
     version: string;
     releaseNotes: string;
+    tags?: string[];
     playableWeb: PlayableWebBuild | null;
     videos: VideoAsset[];
     binaries: BinaryArtifact[];
@@ -498,11 +523,25 @@ export async function addProjectVersion(
   return parseJson<{ project: ProjectEntry; version: ProjectVersion; catalog: VaultCatalog }>(res);
 }
 
+export async function updateProjectTags(
+  token: string | null | undefined,
+  slug: string,
+  tags: string[]
+): Promise<{ project: ProjectEntry; catalog: VaultCatalog }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(slug)}`, {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ tags }),
+  });
+  return parseJson<{ project: ProjectEntry; catalog: VaultCatalog }>(res);
+}
+
 export async function updateVersionMeta(
   token: string | null | undefined,
   slug: string,
   versionId: string,
-  patch: { isFavorite?: boolean; releaseNotes?: string }
+  patch: { isFavorite?: boolean; releaseNotes?: string; tags?: string[] }
 ): Promise<{ project: ProjectEntry; version: ProjectVersion; catalog: VaultCatalog }> {
   const res = await fetch(
     `/api/projects/${encodeURIComponent(slug)}/versions/${encodeURIComponent(versionId)}`,
@@ -514,6 +553,31 @@ export async function updateVersionMeta(
     }
   );
   return parseJson<{ project: ProjectEntry; version: ProjectVersion; catalog: VaultCatalog }>(res);
+}
+
+export async function createGlobalTag(
+  token: string | null | undefined,
+  tag: string
+): Promise<{ tag: string; catalog: VaultCatalog }> {
+  const res = await fetch('/api/tags', {
+    method: 'POST',
+    credentials: 'include',
+    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ tag }),
+  });
+  return parseJson<{ tag: string; catalog: VaultCatalog }>(res);
+}
+
+export async function deleteGlobalTag(
+  token: string | null | undefined,
+  tag: string
+): Promise<{ catalog: VaultCatalog }> {
+  const res = await fetch(`/api/tags/${encodeURIComponent(tag)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: authHeaders(token),
+  });
+  return parseJson<{ catalog: VaultCatalog }>(res);
 }
 
 export async function addVideosToVersion(

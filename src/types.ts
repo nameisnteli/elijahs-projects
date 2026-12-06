@@ -32,6 +32,7 @@ export interface ProjectVersion {
   releaseNotes: string;
   createdAt: string;
   isFavorite?: boolean;
+  tags: string[];
   playableWeb: PlayableWebBuild | null;
   videos: VideoAsset[];
   binaries: BinaryArtifact[];
@@ -44,6 +45,7 @@ export interface ProjectEntry {
   category: ProjectCategory;
   stack: string[];
   summary: string;
+  tags: string[];
   coverKey: string | null;
   createdAt: string;
   updatedAt: string;
@@ -52,6 +54,7 @@ export interface ProjectEntry {
 
 export interface VaultCatalog {
   updatedAt: string;
+  tags: string[];
   projects: ProjectEntry[];
 }
 

@@ -10,6 +10,7 @@ import {
   Plus,
   RotateCw,
   Star,
+  Tag,
   Trash2,
   Upload,
   Video,
@@ -24,11 +25,14 @@ import {
   fetchSignedMediaUrl,
   formatBytes,
   formatDate,
+  isHiddenByTags,
+  normalizeTagsClient,
   platformLabel,
   updateVersionMeta,
   uploadAssetSmart,
   uploadPlayableZip,
 } from '../lib/api';
+import { TagPicker } from './TagPicker';
 import type {
   BinaryArtifact,
   ProjectEntry,
@@ -42,10 +46,13 @@ interface VersionBinViewProps {
   version: ProjectVersion;
   isAuthenticated: boolean;
   adminToken: string | null;
+  allTags: string[];
+  hiddenTags: string[];
   onRequireUnlock: () => void;
   onBackToProject: () => void;
   onSelectVersion: (versionId: string) => void;
   onCatalogUpdated: (catalog: VaultCatalog, updatedProject?: ProjectEntry) => void;
+  onCreateTag: (tag: string) => Promise<void>;
 }
 
 export function VersionBinView({
@@ -53,10 +60,13 @@ export function VersionBinView({
   version,
   isAuthenticated,
   adminToken,
+  allTags,
+  hiddenTags,
   onRequireUnlock,
   onBackToProject,
   onSelectVersion,
   onCatalogUpdated,
+  onCreateTag,
 }: VersionBinViewProps) {
   const [theaterTab, setTheaterTab] = useState<'play' | 'videos'>(
     version.playableWeb ? 'play' : 'videos'
@@ -73,6 +83,8 @@ export function VersionBinView({
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [actionError, setActionError] = useState<string | null>(null);
   const [togglingFavorite, setTogglingFavorite] = useState(false);
+  const [editingTags, setEditingTags] = useState(false);
+  const [savingTags, setSavingTags] = useState(false);
   const [fitToStage, setFitToStage] = useState(true);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
@@ -215,6 +227,25 @@ export function VersionBinView({
       setActionError(err instanceof Error ? err.message : 'Unable to update favorite status.');
     } finally {
       setTogglingFavorite(false);
+    }
+  };
+
+  const handleUpdateTags = async (nextTags: string[]) => {
+    if (!isAuthenticated) {
+      onRequireUnlock();
+      return;
+    }
+    try {
+      setSavingTags(true);
+      setActionError(null);
+      const res = await updateVersionMeta(adminToken, project.slug, version.id, {
+        tags: nextTags,
+      });
+      onCatalogUpdated(res.catalog, res.project);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update version tags.');
+    } finally {
+      setSavingTags(false);
     }
   };
 
@@ -417,6 +448,10 @@ export function VersionBinView({
   };
 
   const showBinariesSection = project.category !== 'web-xr' || version.binaries.length > 0;
+  const versionTags = normalizeTagsClient(version.tags);
+  const visibleSiblings = project.versions.filter(
+    (sibling) => sibling.id === version.id || !isHiddenByTags(sibling.tags, hiddenTags)
+  );
 
   return (
     <div className="space-y-6">
@@ -447,6 +482,10 @@ export function VersionBinView({
                 </span>
               </>
             )}
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[var(--tv-text-secondary)]">
+              Tag: {versionTags.join(', ')}
+            </span>
           </div>
 
           <h1 className="font-display text-2xl font-bold text-[var(--tv-text)]">
@@ -459,9 +498,9 @@ export function VersionBinView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {project.versions.length > 1 && (
+          {visibleSiblings.length > 1 && (
             <div className="flex items-center gap-1 p-1 rounded-lg bg-[var(--tv-surface)] border border-[var(--tv-border)]">
-              {project.versions.map((sibling) => (
+              {visibleSiblings.map((sibling) => (
                 <button
                   key={sibling.id}
                   type="button"
@@ -476,6 +515,21 @@ export function VersionBinView({
                 </button>
               ))}
             </div>
+          )}
+
+          {isAuthenticated && (
+            <button
+              type="button"
+              onClick={() => setEditingTags((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                editingTags
+                  ? 'border-[var(--tv-accent)] bg-[var(--tv-accent-soft)] text-[var(--tv-accent-fg)]'
+                  : 'border-[var(--tv-border)] bg-[var(--tv-surface)] text-[var(--tv-surface-text)] hover:border-[var(--tv-accent)]'
+              }`}
+            >
+              <Tag className="w-3.5 h-3.5 text-[var(--tv-accent-fg)]" />
+              <span>Tags</span>
+            </button>
           )}
 
           <button
@@ -504,6 +558,19 @@ export function VersionBinView({
           )}
         </div>
       </div>
+
+      {editingTags && isAuthenticated && (
+        <div className="rounded-xl border border-[var(--tv-accent-border)] bg-[var(--tv-surface)] p-4">
+          <TagPicker
+            label={`Tags for ${version.version}`}
+            selectedTags={versionTags}
+            availableTags={allTags}
+            disabled={savingTags}
+            onCreateTag={onCreateTag}
+            onChange={handleUpdateTags}
+          />
+        </div>
+      )}
 
       {confirmDeleteVersion && (
         <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-4 flex flex-wrap items-center justify-between gap-4">

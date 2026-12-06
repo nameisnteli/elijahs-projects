@@ -6,7 +6,6 @@ interface HeaderProps {
   themeColors: TriColorValues;
   onResetHome: () => void;
   onSelectCategory: (category: 'all' | ProjectCategory) => void;
-  onOpenSetup: () => void;
   onOpenThemeStudio: () => void;
   onPrimaryAction: () => void;
 }
@@ -16,7 +15,6 @@ export function Header({
   themeColors,
   onResetHome,
   onSelectCategory,
-  onOpenSetup,
   onOpenThemeStudio,
   onPrimaryAction,
 }: HeaderProps) {
@@ -55,10 +53,10 @@ export function Header({
           </button>
           <button
             type="button"
-            onClick={onOpenSetup}
+            onClick={() => onSelectCategory('native-app')}
             className="hover:text-[var(--tv-text)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            R2 Setup
+            Desktop &amp; Mobile
           </button>
         </nav>
 
